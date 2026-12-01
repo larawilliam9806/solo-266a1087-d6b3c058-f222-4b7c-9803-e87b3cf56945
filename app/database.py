@@ -58,6 +58,38 @@ CREATE TABLE IF NOT EXISTS migration_state (
 )
 """
 
+# Heartbeat state is additive: older rows simply have no heartbeat yet.
+# ``last_heartbeat_seq`` is the device sequence of the last *accepted*
+# report; ``last_heartbeat_at_ms`` is the service receive time of that
+# report.  Both are kept on duplicate/out-of-order reports.
+HEARTBEAT_DDL = {
+    "last_heartbeat_at_ms": (
+        "ALTER TABLE devices ADD COLUMN last_heartbeat_at_ms INTEGER"
+    ),
+    "last_heartbeat_seq": (
+        "ALTER TABLE devices ADD COLUMN last_heartbeat_seq INTEGER"
+    ),
+}
+
+# One partial expression index per supported patrol depth.  The patrol
+# query filters and sorts on the same expression, so SQLite can seek
+# straight to the overdue rows instead of scanning all reporting devices.
+# ``heartbeat_period_ms`` is non-NULL once a row is migrated; the COALESCE
+# fallback also covers legacy rows before the backfill reaches them, and
+# this seconds*1000 value equals what the pure unit backfill will store,
+# so the due time never moves just because a row was converted.
+PATROL_INDEXES = tuple(
+    f"""
+    CREATE INDEX IF NOT EXISTS idx_devices_patrol_due_{missed}
+    ON devices (
+        last_heartbeat_at_ms
+        + COALESCE(heartbeat_period_ms, heartbeat_period * 1000) * {missed}
+    )
+    WHERE enabled = 1 AND last_heartbeat_at_ms IS NOT NULL
+    """
+    for missed in (2, 3)
+)
+
 
 def init_db(db_path: str) -> None:
     """Create the schema on a fresh database and upgrade a legacy one.
@@ -75,6 +107,13 @@ def init_db(db_path: str) -> None:
                 "ALTER TABLE devices ADD COLUMN heartbeat_period_ms INTEGER"
             )
         conn.execute(MIGRATION_STATE_SCHEMA)
+        # Additive heartbeat columns; safe on both legacy and fresh rows.
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(devices)")}
+        for column, ddl in HEARTBEAT_DDL.items():
+            if column not in cols:
+                conn.execute(ddl)
+        for ddl in PATROL_INDEXES:
+            conn.execute(ddl)
         conn.execute(
             "INSERT OR IGNORE INTO migration_state (id, last_migrated_id) "
             "VALUES (1, 0)"
@@ -111,6 +150,96 @@ def get_device(conn: sqlite3.Connection, device_id: int) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM devices WHERE id = ?", (device_id,)
     ).fetchone()
+
+
+def get_device_by_no(
+    conn: sqlite3.Connection, device_no: str
+) -> sqlite3.Row | None:
+    """Devices identify themselves by their stable, unique device number."""
+    return conn.execute(
+        "SELECT * FROM devices WHERE name = ?", (device_no,)
+    ).fetchone()
+
+
+def record_heartbeat(
+    conn: sqlite3.Connection,
+    *,
+    device_no: str,
+    seq: int,
+    received_at_ms: int,
+) -> tuple[sqlite3.Row | None, bool]:
+    """Record one heartbeat report for a single device.
+
+    Returns ``(row, accepted)``.  ``row is None`` means the device number is
+    unknown.  A report is accepted only when its sequence is strictly newer
+    than the last accepted one.  Duplicate or smaller sequences are ignored
+    as a whole and the original receive time is kept.
+
+    The UPDATE touches only the heartbeat columns and a single row, so it
+    never conflicts with the configurators (which own the period/enabled
+    columns), never bumps ``revision``, and no other device is scanned.
+    The sequence comparison lives in the WHERE clause so concurrent reports
+    can never move the accepted sequence backwards; RETURNING makes the
+    accepted row and the write one atomic statement.
+    """
+    accepted_row = conn.execute(
+        "UPDATE devices "
+        "SET last_heartbeat_at_ms = ?, last_heartbeat_seq = ? "
+        "WHERE name = ? "
+        "AND (last_heartbeat_seq IS NULL OR ? > last_heartbeat_seq) "
+        "RETURNING name, last_heartbeat_at_ms, last_heartbeat_seq",
+        (received_at_ms, seq, device_no, seq),
+    ).fetchone()
+    if accepted_row is not None:
+        return accepted_row, True
+
+    # Either the device is unknown or the report was a duplicate/regression;
+    # in both cases the stored row is returned unchanged.
+    row = get_device_by_no(conn, device_no)
+    if row is None:
+        return None, False
+    return row, False
+
+
+def due_expression(missed: int) -> str:
+    """SQL expression for the overdue instant of a reporting device.
+
+    ``last receive + actual period * missed count``.  Kept in one place so
+    the patrol query, the partial indexes and any diagnostics agree.
+    """
+    return (
+        "last_heartbeat_at_ms "
+        "+ COALESCE(heartbeat_period_ms, heartbeat_period * 1000) "
+        f"* {int(missed)}"
+    )
+
+
+def find_overdue_devices(
+    conn: sqlite3.Connection,
+    *,
+    missed: int,
+    as_of_ms: int,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """Return enabled, reporting devices whose due time has been reached.
+
+    One statement sees one committed snapshot; ``as_of_ms`` is the single
+    patrol instant.  The predicate and ORDER BY both use
+    :func:`due_expression`, which is backed by a partial expression index,
+    so this seeks directly to overdue rows instead of scanning devices.
+    """
+    due = due_expression(missed)
+    return list(
+        conn.execute(
+            f"SELECT id, name, last_heartbeat_at_ms, last_heartbeat_seq, "
+            f"{due} AS due_at_ms "
+            "FROM devices "
+            "WHERE enabled = 1 AND last_heartbeat_at_ms IS NOT NULL "
+            f"AND {due} <= ? "
+            "ORDER BY due_at_ms ASC, id ASC LIMIT ?",
+            (as_of_ms, limit),
+        )
+    )
 
 
 def list_devices(conn: sqlite3.Connection) -> list[sqlite3.Row]:

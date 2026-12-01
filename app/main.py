@@ -11,7 +11,7 @@ from fastapi import FastAPI
 
 from .config import Settings, settings as default_settings
 from .database import init_db
-from .routers import devices_v1, devices_v2, migration
+from .routers import devices_v1, devices_v2, heartbeats, migration
 
 
 def create_app(app_settings: Settings | None = None) -> FastAPI:
@@ -38,6 +38,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
     app.include_router(devices_v1.router)
     app.include_router(devices_v2.router)
+    app.include_router(heartbeats.router)
     app.include_router(migration.router)
 
     @app.get("/health", tags=["meta"])

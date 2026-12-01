@@ -9,6 +9,8 @@ services:
       DB_PATH: /data/devices.db
       DEFAULT_BATCH_LIMIT: "3"
       MAX_BATCH_LIMIT: "10000"
+      DEFAULT_PATROL_LIMIT: "100"
+      MAX_PATROL_LIMIT: "1000"
     volumes:
       - device_data:/data
     healthcheck:

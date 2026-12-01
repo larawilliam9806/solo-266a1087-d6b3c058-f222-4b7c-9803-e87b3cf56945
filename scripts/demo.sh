@@ -7,6 +7,7 @@
 #   3. stale-revision conflict on both API versions
 #   4. old-configurator round-trip save (enabled only, period preserved)
 #   5. new-configurator ms write and rounded-up v1 view
+#   6. heartbeat reporting + missed-heartbeat patrol (offline devices)
 #
 # Usage:
 #   ./scripts/demo.sh                 # against docker compose / local server
@@ -77,3 +78,39 @@ get /admin/migration/remaining | python3 -m json.tool
 c "final state from both APIs"
 get /api/v1/devices | python3 -m json.tool
 get /api/v2/devices | python3 -m json.tool
+
+# -------------------------------------------------------------------------
+# Heartbeat patrol
+# -------------------------------------------------------------------------
+# camera-door (id 6) has a 5 s period in the sample: two misses are overdue
+# after 10 s of silence; controller-line-a (1 s) is overdue after 2 s.
+
+c "device camera-door reports heartbeat seq 1"
+post /api/heartbeats -d '{"device_no": "camera-door", "seq": 1}' | python3 -m json.tool
+
+c "same seq again is ignored (no-op, original receive time kept)"
+post /api/heartbeats -d '{"device_no": "camera-door", "seq": 1}' | python3 -m json.tool
+
+c "wait 11 s: camera-door is 2 x 5 s overdue, but not yet at 3 misses"
+sleep 11
+get '/api/patrol/offline?missed=2&limit=10' | python3 -m json.tool
+get '/api/patrol/offline?missed=3&limit=10' | python3 -m json.tool
+
+c "reconfigure camera-door to 60 s via v2 (revision 1 -> 2)"
+put /api/v2/devices/6 -d '{"revision": 1, "heartbeat_period_ms": 60000, "enabled": true}' \
+  | python3 -m json.tool
+
+c "patrol now uses the new period: camera-door is no longer overdue"
+get '/api/patrol/offline?missed=2&limit=10' | python3 -m json.tool
+
+c "a stale heartbeat (old seq) after the config change is ignored"
+post /api/heartbeats -d '{"device_no": "camera-door", "seq": 1}' | python3 -m json.tool
+
+c "a fresh seq is accepted and restarts the countdown"
+post /api/heartbeats -d '{"device_no": "camera-door", "seq": 2}' | python3 -m json.tool
+get '/api/patrol/offline?missed=2&limit=10' | python3 -m json.tool
+
+c "disabled devices and devices that never reported are excluded"
+put /api/v2/devices/6 -d '{"revision": 2, "heartbeat_period_ms": 60000, "enabled": false}' \
+  | python3 -m json.tool
+get '/api/patrol/offline?missed=2&limit=10' | python3 -m json.tool

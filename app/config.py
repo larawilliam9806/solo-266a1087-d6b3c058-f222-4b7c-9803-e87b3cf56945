@@ -23,6 +23,9 @@ class Settings:
     default_batch_limit: int = _env_int("DEFAULT_BATCH_LIMIT", 100)
     # Hard ceiling for a single migration batch.
     max_batch_limit: int = _env_int("MAX_BATCH_LIMIT", 10_000)
+    # Default/max page size for the heartbeat patrol (returned rows).
+    default_patrol_limit: int = _env_int("DEFAULT_PATROL_LIMIT", 100)
+    max_patrol_limit: int = _env_int("MAX_PATROL_LIMIT", 1000)
 
 
 settings = Settings()

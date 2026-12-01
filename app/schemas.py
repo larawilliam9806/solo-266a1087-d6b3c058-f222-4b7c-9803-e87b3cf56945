@@ -76,3 +76,45 @@ class MigrationStatus(BaseModel):
 class MigrationRunResult(MigrationStatus):
     batch_converted: int
     converted: list[dict]
+
+
+# --- device heartbeat reporting -----------------------------------------
+
+class HeartbeatReport(BaseModel):
+    # Device number: the stable unique identifier the device knows itself by.
+    device_no: str = Field(min_length=1, max_length=128)
+    # Device-local sequence. It restarts at a small value after a reboot and
+    # the service only accepts strictly increasing values.
+    seq: int = Field(ge=0)
+
+
+class HeartbeatAccepted(BaseModel):
+    device_no: str
+    accepted: bool
+    # The accepted report's receive time and sequence.  On a duplicate or
+    # regressed report these are the previously accepted values (unchanged).
+    last_heartbeat_at_ms: int
+    last_heartbeat_seq: int
+
+
+# --- heartbeat patrol ---------------------------------------------------
+
+class PatrolReport(BaseModel):
+    # The single instant this patrol was evaluated at (ms since epoch).
+    as_of_ms: int
+    missed: int
+    limit: int
+    # Devices whose due time is at or before ``as_of_ms``, earliest first.
+    overdue_count: int
+    truncated: bool = False
+    devices: list["OverdueDevice"]
+
+
+class OverdueDevice(BaseModel):
+    device_no: str
+    # last accepted heartbeat receive time + actual period * missed
+    due_at_ms: int
+
+
+PatrolReport.model_rebuild()
+
